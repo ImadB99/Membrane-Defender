@@ -1,0 +1,1256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Membo: Membrane Defender</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+body { background:#030810; display:flex; justify-content:center; align-items:center;
+       height:100vh; font-family:'Courier New',monospace; overflow:hidden; user-select:none; }
+canvas { display:block; cursor:crosshair; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+'use strict';
+
+// ─── Setup ────────────────────────────────────────────────────────────────────
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+const W = 1280, H = 720;
+canvas.width = W; canvas.height = H;
+
+const WORLD_W    = 7500;
+const WORLD_H    = 7500;
+const BORDER_ZONE = 480;   // px from edge — repulsion + visual boundary
+
+// ─── Input ────────────────────────────────────────────────────────────────────
+const keys = {};
+document.addEventListener('keydown', e => {
+    keys[e.key.toLowerCase()] = true;
+    if (e.key === ' ') e.preventDefault();
+    handleKey(e.key);
+});
+document.addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+
+// ─── Math helpers ─────────────────────────────────────────────────────────────
+const dist  = (ax,ay,bx,by) => Math.sqrt((bx-ax)**2+(by-ay)**2);
+const ang   = (ax,ay,bx,by) => Math.atan2(by-ay, bx-ax);
+const clamp = (v,lo,hi)     => Math.max(lo, Math.min(hi, v));
+const rng   = (a,b)         => a + Math.random()*(b-a);
+const irng  = (a,b)         => Math.floor(rng(a, b+1));
+
+// ─── Music Engine (Web Audio API) ─────────────────────────────────────────────
+const Music = (() => {
+    let AC, master, compressor, running=false, muted=false, nextT=0, step=0;
+    const BPM=118, BEAT=60/BPM, SUB=BEAT/4;
+    // E minor pentatonic across octaves
+    const BASS = [41.2, 49.0, 55.0, 61.7, 73.4];
+    const MELO = [164.8, 196.0, 220.0, 246.9, 293.7, 329.6, 392.0];
+
+    function tone(freq, vol, dur, type, when) {
+        const o=AC.createOscillator(), g=AC.createGain();
+        o.type=type; o.frequency.value=freq;
+        g.gain.setValueAtTime(0,when);
+        g.gain.linearRampToValueAtTime(vol, when+0.008);
+        g.gain.exponentialRampToValueAtTime(0.001, when+dur);
+        o.connect(g); g.connect(master);
+        o.start(when); o.stop(when+dur+0.02);
+    }
+    function kick(when) {
+        const o=AC.createOscillator(), g=AC.createGain();
+        o.type='sine';
+        o.frequency.setValueAtTime(180,when);
+        o.frequency.exponentialRampToValueAtTime(38, when+0.1);
+        g.gain.setValueAtTime(0.55,when);
+        g.gain.exponentialRampToValueAtTime(0.001,when+0.22);
+        o.connect(g); g.connect(master);
+        o.start(when); o.stop(when+0.25);
+    }
+    function hihat(when, vol=0.03) {
+        const buf=AC.createBuffer(1,Math.floor(AC.sampleRate*0.04),AC.sampleRate);
+        const d=buf.getChannelData(0); for(let i=0;i<d.length;i++) d[i]=Math.random()*2-1;
+        const s=AC.createBufferSource(); s.buffer=buf;
+        const f=AC.createBiquadFilter(); f.type='highpass'; f.frequency.value=8000;
+        const g=AC.createGain(); g.gain.setValueAtTime(vol,when); g.gain.exponentialRampToValueAtTime(0.001,when+0.03);
+        s.connect(f); f.connect(g); g.connect(master);
+        s.start(when); s.stop(when+0.05);
+    }
+
+    function sched() {
+        if (!running) return;
+        const now = AC.currentTime;
+        while (nextT < now + 0.12) {
+            const t  = nextT;
+            const s16 = step % 16;
+            const s32 = step % 32;
+            // Kick: 0, 8
+            if (s16===0||s16===8) kick(t);
+            // Hi-hat every other sub
+            if (s16%2===0) hihat(t, s16%4===0 ? 0.045 : 0.02);
+            // Open hat
+            if (s16===4||s16===12) hihat(t, 0.055);
+            // Bass
+            if (s16===0)  tone(BASS[0], 0.28, BEAT*1.9, 'sawtooth', t);
+            if (s16===6)  tone(BASS[2], 0.22, BEAT*0.9, 'sawtooth', t);
+            if (s16===8)  tone(BASS[1], 0.25, BEAT*1.9, 'sawtooth', t);
+            if (s16===14) tone(BASS[3], 0.18, BEAT*0.9, 'sawtooth', t);
+            // Melody (soft sine)
+            const meloPat = [2,6,10,14,18,22,26,30];
+            const meloNts = [0,2,4,3,1,5,2,0];
+            for(let i=0;i<meloPat.length;i++) {
+                if(s32===meloPat[i]) tone(MELO[meloNts[i]], 0.04, BEAT*0.6, 'sine', t);
+            }
+            nextT += SUB;
+            step++;
+        }
+        setTimeout(sched, 14);
+    }
+
+    return {
+        start() {
+            if (muted) return;
+            if (AC) { if(AC.state==='suspended') AC.resume(); if(!running){running=true;nextT=AC.currentTime;sched();} return; }
+            AC = new (window.AudioContext||window.webkitAudioContext)();
+            master     = AC.createGain(); master.gain.value = 0.18;
+            compressor = AC.createDynamicsCompressor();
+            master.connect(compressor); compressor.connect(AC.destination);
+            // Drone
+            const dO=AC.createOscillator(), dF=AC.createBiquadFilter(), dG=AC.createGain();
+            dO.type='sine'; dO.frequency.value=41.2;
+            dF.type='lowpass'; dF.frequency.value=85;
+            dG.gain.value=0.22;
+            dO.connect(dF); dF.connect(dG); dG.connect(master); dO.start();
+            // Noise wash
+            const nb=AC.createBuffer(1,AC.sampleRate*3,AC.sampleRate);
+            const nd=nb.getChannelData(0); for(let i=0;i<nd.length;i++) nd[i]=Math.random()*2-1;
+            const ns=AC.createBufferSource(); ns.buffer=nb; ns.loop=true;
+            const nf=AC.createBiquadFilter(); nf.type='bandpass'; nf.frequency.value=280; nf.Q.value=0.6;
+            const ng=AC.createGain(); ng.gain.value=0.038;
+            ns.connect(nf); nf.connect(ng); ng.connect(master); ns.start();
+            running=true; nextT=AC.currentTime; step=0; sched();
+        },
+        toggle() {
+            muted=!muted;
+            if(muted && master) master.gain.setTargetAtTime(0,AC.currentTime,0.3);
+            else if(!muted) { master.gain.setTargetAtTime(0.18,AC.currentTime,0.3); this.start(); }
+            return !muted;
+        },
+        isMuted(){ return muted; },
+    };
+})();
+
+// ─── Game state ───────────────────────────────────────────────────────────────
+let gState='menu', gTime=0, score=0, kills=0, totalDmg=0, bossAlert=0;
+const cam = { x:WORLD_W/2, y:WORLD_H/2 };
+
+// ─── Player ───────────────────────────────────────────────────────────────────
+const P = {
+    x:WORLD_W/2, y:WORLD_H/2,
+    hp:100, maxHp:100,
+    speed:185,
+    xp:0, xpNext:3,
+    level:1,
+    iframes:0,
+    facing:1, wt:0, wf:0,
+    regen:0,
+    weapons:[], pass:{},
+};
+
+// ─── Active boosts ────────────────────────────────────────────────────────────
+const boosts = { speed:0, magnet:0 };
+
+// ─── Weapon definitions ───────────────────────────────────────────────────────
+const WDEFS = {
+    waterJet: {
+        name:'Water Jet', desc:'Fires streams at nearest contaminant', icon:'💧', maxLv:8,
+        cd:   [1.2,1.0,0.9,0.8,0.7,0.6,0.5,0.35],
+        dmg:  [15, 22, 28, 36, 45, 56, 68, 85],
+        cnt:  [1,  1,  2,  2,  3,  3,  4,  4 ],
+        spd:380, sz:[8,9,10,11,12,13,14,16], pierce:[1,1,1,2,2,3,3,5],
+        col:'#64c8ff',
+    },
+    pressureWave: {
+        name:'Pressure Wave', desc:'Radial burst in all directions', icon:'🌊', maxLv:8,
+        cd:   [2.8,2.5,2.2,1.9,1.6,1.3,1.0,0.8],
+        dmg:  [22, 32, 44, 58, 74, 92,112,140],
+        cnt:  [4,  5,  6,  7,  8,  8,  8,  8 ],
+        spd:220, sz:[12,14,16,18,20,22,24,28], pierce:[3,3,4,5,5,6,7,8],
+        col:'#44ddff',
+    },
+    backwash: {
+        name:'Backwash Orbs', desc:'Orbiting cleansing spheres', icon:'⚡', maxLv:8, orbit:true,
+        cd:[0,0,0,0,0,0,0,0], dmg:[9,13,17,22,28,36,46,58],
+        cnt:[2,2,3,3,4,4,5,6], sz:[14,16,18,20,22,24,26,30],
+        col:'#ffdd44',
+    },
+    chemDose: {
+        name:'Chemical Dosing', desc:'Rains corrosive treatment drops', icon:'🧪', maxLv:8,
+        cd:   [2.2,2.0,1.8,1.5,1.3,1.1,0.9,0.7],
+        dmg:  [10, 14, 19, 25, 32, 40, 50, 62],
+        cnt:  [3,  4,  4,  5,  5,  6,  7,  8 ],
+        spd:0, sz:[10,12,12,14,14,16,16,18], pierce:[99,99,99,99,99,99,99,99],
+        dot:  [4,  5,  7,  9, 12, 15, 19, 24],
+        col:'#88ff44',
+    },
+    shield: {
+        name:'Membrane Shield', desc:'Expanding barrier damages contacts', icon:'🛡️', maxLv:8,
+        cd:   [4.5,4.0,3.5,3.0,2.5,2.0,1.6,1.2],
+        dmg:  [40, 55, 72, 92,116,145,180,220],
+        cnt:  [1,  1,  1,  2,  2,  2,  3,  3 ],
+        spd:0, sz:[90,100,110,90,100,110,90,105], pierce:[99,99,99,99,99,99,99,99],
+        col:'#bb66ff',
+    },
+    nanoFilter: {
+        name:'Nano-Filter', desc:'Constant damage aura around Membo', icon:'🔬', maxLv:8, aura:true,
+        cd:[0,0,0,0,0,0,0,0], dmg:[2.5,3.5,4.5,6,8,10,13,17],
+        sz:[65,80,100,120,148,180,216,260], col:'#ff8844',
+    },
+};
+
+// ─── Passive definitions ───────────────────────────────────────────────────────
+const PDEFS = {
+    flowRate:   { name:'Flow Rate',          desc:'+20% move speed per level',       icon:'🌀', max:5 },
+    integrity:  { name:'Membrane Integrity', desc:'+35 max HP per level',            icon:'❤️',  max:5 },
+    poreSize:   { name:'Pore Calibration',   desc:'+15% size & damage',             icon:'🔵', max:5 },
+    osmotic:    { name:'Osmotic Pressure',   desc:'+20% weapon damage',             icon:'💥', max:5 },
+    magnet:     { name:'XP Magnet',          desc:'Larger XP collection radius',    icon:'🧲', max:5 },
+    regen:      { name:'Bio-Recovery',       desc:'+0.8 HP/s regeneration',         icon:'💚', max:5 },
+    cooldown:   { name:'Pressure Cycling',   desc:'-10% weapon cooldowns',          icon:'⏱️',  max:5 },
+    resistance: { name:'Filtration Barrier', desc:'-12% incoming damage per level', icon:'🔰', max:5 },
+};
+
+// ─── Enemy definitions ─────────────────────────────────────────────────────────
+// baseDmg ranges 1 (weakest) → 100 (strongest boss)
+const EDEFS = {
+    bacterium:   { name:'Bacterium',        hp:28,   spd:72,  dmg:1,   xp:2,  pts:10,  w:22, h:16, col:'#cc3333', unlockT:0,   wt:10 },
+    nanoParticle:{ name:'Nano-Particle',    hp:14,   spd:145, dmg:1,   xp:1,  pts:8,   w:12, h:12, col:'#ff9944', unlockT:0,   wt:9  },
+    virus:       { name:'Virus Particle',   hp:22,   spd:105, dmg:2,   xp:2,  pts:15,  w:18, h:18, col:'#aa44cc', unlockT:30,  wt:8  },
+    colloid:     { name:'Colloid Cluster',  hp:50,   spd:88,  dmg:4,   xp:3,  pts:20,  w:22, h:22, col:'#dd8833', unlockT:60,  wt:7  },
+    microplastic:{ name:'Micro-Plastic',    hp:90,   spd:45,  dmg:8,   xp:5,  pts:28,  w:32, h:28, col:'#778899', unlockT:90,  wt:5  },
+    biofoulant:  { name:'Bio-Foulant',      hp:220,  spd:32,  dmg:15,  xp:15, pts:90,  w:52, h:46, col:'#228833', unlockT:120, wt:3  },
+    megaContam:  { name:'MEGA-CONTAMINANT', hp:3200, spd:52,  dmg:60,  xp:100,pts:1000,w:110,h:110,col:'#ff2222', boss:true },
+    superBiofilm:{ name:'SUPER BIOFILM',    hp:8500, spd:38,  dmg:100, xp:250,pts:3500,w:150,h:130,col:'#116622', boss:true },
+};
+
+// ─── Powerup types ─────────────────────────────────────────────────────────────
+const PUPTYPES = [
+    { id:'magnet', icon:'🧲', col:'#ff88ff', label:'MAGNET',  duration:6  },
+    { id:'speed',  icon:'⚡', col:'#ffff44', label:'SPEED',   duration:8  },
+    { id:'health', icon:'💊', col:'#ff4455', label:'HEAL',    duration:0  },
+];
+
+// ─── Arrays ────────────────────────────────────────────────────────────────────
+let enemies=[], projs=[], xpOrbs=[], particles=[], dmgNums=[];
+let obstacles=[];    // { type:'col'|'wall', x,y, r(col) or w,h(wall) }
+let powerups=[];     // { id, col, label, duration, x,y, life, anim }
+let spawnTimer=0, orbitAng=0, pupTimer=0;
+const bossLog={};
+let levelChoices=[];
+
+// ─── Stats helpers ─────────────────────────────────────────────────────────────
+function dmgMult()  { return 1 + (P.pass.osmotic||0)*0.2 + (P.pass.poreSize||0)*0.15; }
+function szMult()   { return 1 + (P.pass.poreSize||0)*0.15; }
+function spdMult()  { return 1 + (P.pass.flowRate||0)*0.2 + (boosts.speed>0 ? 0.65 : 0); }
+function cdMult()   { return 1 - (P.pass.cooldown||0)*0.1; }
+function magnetR()  { return (boosts.magnet>0 ? 900 : 90) + (P.pass.magnet||0)*45; }
+
+// Incoming dmg multiplier: +5% per game-minute, reduced by Filtration Barrier
+function incomingDmgMult() {
+    const timeMult  = 1 + (gTime/60)*0.05;
+    const reduction = (P.pass.resistance||0)*0.12;
+    return timeMult * Math.max(0, 1-reduction);
+}
+
+// ─── Nearest enemy ────────────────────────────────────────────────────────────
+function nearest(x,y) {
+    let best=null, bd=Infinity;
+    for (const e of enemies) { const d=dist(x,y,e.x,e.y); if(d<bd){best=e;bd=d;} }
+    return best;
+}
+
+// ─── Spawn helpers ─────────────────────────────────────────────────────────────
+// Enemies always spawn off-camera, never from world border region
+function spawnEdge() {
+    const mg=130;
+    const side=irng(0,3);
+    let sx, sy;
+    if      (side===0){ sx=rng(cam.x-W/2-mg,cam.x+W/2+mg); sy=cam.y-H/2-mg; }
+    else if (side===1){ sx=cam.x+W/2+mg; sy=rng(cam.y-H/2-mg,cam.y+H/2+mg); }
+    else if (side===2){ sx=rng(cam.x-W/2-mg,cam.x+W/2+mg); sy=cam.y+H/2+mg; }
+    else              { sx=cam.x-W/2-mg; sy=rng(cam.y-H/2-mg,cam.y+H/2+mg); }
+    // Keep inside the playable zone (not the border region)
+    return {
+        x: clamp(sx, BORDER_ZONE+40, WORLD_W-BORDER_ZONE-40),
+        y: clamp(sy, BORDER_ZONE+40, WORLD_H-BORDER_ZONE-40),
+    };
+}
+
+function mkEnemy(type) {
+    const def=EDEFS[type], pos=spawnEdge();
+    const hpScale=1+gTime/300, spdScale=1+gTime/500;
+    return {
+        type,def, x:pos.x,y:pos.y,
+        hp:def.hp*hpScale, maxHp:def.hp*hpScale,
+        spd:def.spd*spdScale,
+        dmg:def.dmg, w:def.w, h:def.h, col:def.col,
+        xp:def.xp, pts:def.pts, boss:false,
+        dot:0, dotT:0, hitTimer:0,
+        anim:Math.random()*Math.PI*2,
+        id:Math.random(), dead:false,
+    };
+}
+
+function spawnBoss(type) {
+    const def=EDEFS[type];
+    const off=Math.random()>0.5?750:-750;
+    const e={
+        type,def,
+        x:clamp(P.x+off,         BORDER_ZONE+80, WORLD_W-BORDER_ZONE-80),
+        y:clamp(P.y+(Math.random()>0.5?500:-500), BORDER_ZONE+80, WORLD_H-BORDER_ZONE-80),
+        hp:def.hp, maxHp:def.hp,
+        spd:def.spd, dmg:def.dmg,
+        w:def.w, h:def.h, col:def.col,
+        xp:def.xp, pts:def.pts, boss:true,
+        dot:0, dotT:0, hitTimer:0,
+        anim:0, id:Math.random(), dead:false,
+    };
+    enemies.push(e);
+    bossAlert=5;
+}
+
+// ─── Obstacle generation ───────────────────────────────────────────────────────
+function genObstacles() {
+    obstacles=[];
+    const cx=WORLD_W/2, cy=WORLD_H/2;
+    const SAFE=480; // clear radius around spawn
+
+    // Filtration columns (circles)
+    for (let i=0; i<75; i++) {
+        let x,y,tries=0;
+        do { x=rng(BORDER_ZONE+80,WORLD_W-BORDER_ZONE-80); y=rng(BORDER_ZONE+80,WORLD_H-BORDER_ZONE-80); tries++; }
+        while (dist(cx,cy,x,y)<SAFE && tries<30);
+        if (tries>=30) continue;
+        obstacles.push({ type:'col', x, y, r:rng(22,52) });
+    }
+    // Membrane wall struts (rectangles)
+    for (let i=0; i<50; i++) {
+        let x,y,tries=0;
+        do { x=rng(BORDER_ZONE+80,WORLD_W-BORDER_ZONE-80); y=rng(BORDER_ZONE+80,WORLD_H-BORDER_ZONE-80); tries++; }
+        while (dist(cx,cy,x,y)<SAFE && tries<30);
+        if (tries>=30) continue;
+        const horiz=Math.random()>0.5, len=rng(55,180);
+        obstacles.push({
+            type:'wall',
+            x: horiz ? x-len/2 : x-10,
+            y: horiz ? y-10    : y-len/2,
+            w: horiz ? len : 20,
+            h: horiz ? 20  : len,
+        });
+    }
+}
+
+// ─── Powerup spawning ──────────────────────────────────────────────────────────
+function spawnPowerup() {
+    if (powerups.length>=6) return;
+    const t=PUPTYPES[irng(0,PUPTYPES.length-1)];
+    const a=rng(0,Math.PI*2), r=rng(180,420);
+    powerups.push({
+        ...t,
+        x:clamp(P.x+Math.cos(a)*r, BORDER_ZONE+60, WORLD_W-BORDER_ZONE-60),
+        y:clamp(P.y+Math.sin(a)*r, BORDER_ZONE+60, WORLD_H-BORDER_ZONE-60),
+        life:18, anim:0,
+    });
+}
+
+// ─── Damage / kill helpers ─────────────────────────────────────────────────────
+function hitEnemy(e,dmg,isDot) {
+    if(e.dead) return;
+    e.hp-=dmg; totalDmg+=dmg;
+    const sx=e.x-cam.x+W/2, sy=e.y-cam.y+H/2;
+    dmgNums.push({ x:sx,y:sy, vx:rng(-25,25),vy:-55,
+                   text:Math.ceil(dmg).toString(),
+                   col:isDot?'#88ff44':'#ffffff', life:0.9,max:0.9 });
+    if(e.hp<=0) killEnemy(e);
+}
+function killEnemy(e) {
+    if(e.dead) return; e.dead=true; kills++; score+=e.pts;
+    const n=Math.max(1,Math.ceil(e.xp/2));
+    for(let i=0;i<n;i++) xpOrbs.push({x:e.x+rng(-25,25),y:e.y+rng(-25,25),v:e.xp/n,sz:5+e.xp*0.4});
+    for(let i=0;i<10;i++){
+        const a=(i/10)*Math.PI*2+rng(-0.3,0.3);
+        particles.push({x:e.x,y:e.y,vx:Math.cos(a)*rng(60,180),vy:Math.sin(a)*rng(60,180),col:e.col,sz:rng(3,9),life:0.7,max:0.7});
+    }
+}
+
+// ─── Weapon firing ─────────────────────────────────────────────────────────────
+function fireWeapon(wid,wInst) {
+    const def=WDEFS[wid], lv=wInst.level-1;
+    const dmg=def.dmg[lv]*dmgMult(), sz=(def.sz[lv]||10)*szMult();
+    const pc=def.pierce?def.pierce[lv]:99, cnt=def.cnt?def.cnt[lv]:1;
+
+    if(wid==='waterJet') {
+        const t=nearest(P.x,P.y);
+        const ba=t?ang(P.x,P.y,t.x,t.y):rng(0,Math.PI*2);
+        for(let i=0;i<cnt;i++){
+            const sp=cnt===1?0:(i-(cnt-1)/2)*0.28;
+            const a=ba+sp;
+            projs.push({x:P.x,y:P.y,vx:Math.cos(a)*def.spd,vy:Math.sin(a)*def.spd,
+                        dmg,sz,pierce:pc,pierced:0,col:def.col,life:2.8,type:'bullet',hit:new Set()});
+        }
+    } else if(wid==='pressureWave') {
+        for(let i=0;i<cnt;i++){
+            const a=(i/cnt)*Math.PI*2;
+            projs.push({x:P.x,y:P.y,vx:Math.cos(a)*def.spd,vy:Math.sin(a)*def.spd,
+                        dmg,sz,pierce:pc,pierced:0,col:def.col,life:2.2,type:'bullet',hit:new Set()});
+        }
+    } else if(wid==='chemDose') {
+        for(let i=0;i<cnt;i++){
+            const tx=P.x+rng(-230,230), ty=P.y+rng(-230,230);
+            projs.push({x:tx,y:ty-450,targetY:ty,vx:0,vy:900,
+                        dmg,sz,pierce:pc,pierced:0,col:def.col,life:2.5,type:'drop',hit:new Set(),dot:def.dot[lv]});
+        }
+    } else if(wid==='shield') {
+        for(let i=0;i<cnt;i++)
+            projs.push({x:P.x,y:P.y,vx:0,vy:0,dmg,sz,pierce:pc,pierced:0,col:def.col,life:0.7,type:'ring',hit:new Set()});
+    }
+}
+
+// ─── XP / Levelling ───────────────────────────────────────────────────────────
+function gainXP(amt) {
+    P.xp+=amt;
+    while(P.xp>=P.xpNext){
+        P.xp-=P.xpNext;
+        P.level++;
+        P.xpNext=Math.floor(P.xpNext*1.18+5);
+        gState='levelup'; levelChoices=buildChoices();
+    }
+}
+function buildChoices() {
+    const pool=[];
+    for(const [id,def] of Object.entries(WDEFS)){
+        const inst=P.weapons.find(w=>w.id===id);
+        if(!inst && P.weapons.length<6) pool.push({kind:'weapon',id,def,lv:1});
+        else if(inst&&inst.level<def.maxLv) pool.push({kind:'weapon',id,def,lv:inst.level+1});
+    }
+    for(const [id,def] of Object.entries(PDEFS)){
+        const cur=P.pass[id]||0;
+        if(cur<def.max) pool.push({kind:'passive',id,def,lv:cur+1});
+    }
+    pool.sort(()=>Math.random()-0.5);
+    return pool.slice(0,Math.min(3,pool.length));
+}
+function pickChoice(idx) {
+    const c=levelChoices[idx]; if(!c) return;
+    if(c.kind==='weapon'){
+        const inst=P.weapons.find(w=>w.id===c.id);
+        if(inst) inst.level=c.lv;
+        else P.weapons.push({id:c.id,level:1,timer:0});
+    } else {
+        P.pass[c.id]=(P.pass[c.id]||0)+1;
+        if(c.id==='integrity'){P.maxHp+=35;P.hp=Math.min(P.hp+35,P.maxHp);}
+        if(c.id==='regen')    P.regen+=0.8;
+    }
+    gState='playing'; levelChoices=[];
+}
+
+// ─── Key handler ──────────────────────────────────────────────────────────────
+function handleKey(k) {
+    if(gState==='menu'&&k==='Enter'){ Music.start(); startGame(); }
+    if((gState==='gameover'||gState==='win')&&k==='Enter'){ Music.start(); startGame(); }
+    if(gState==='levelup'){
+        if(k==='1') pickChoice(0);
+        if(k==='2') pickChoice(1);
+        if(k==='3') pickChoice(2);
+    }
+    if(k==='m'||k==='M') Music.toggle();
+}
+
+// ─── Start / Reset ────────────────────────────────────────────────────────────
+function startGame() {
+    gTime=0;score=0;kills=0;totalDmg=0;bossAlert=0;
+    enemies.length=0;projs.length=0;xpOrbs.length=0;
+    particles.length=0;dmgNums.length=0;powerups.length=0;
+    spawnTimer=0;orbitAng=0;pupTimer=0;
+    Object.keys(bossLog).forEach(k=>delete bossLog[k]);
+    boosts.speed=0;boosts.magnet=0;
+
+    P.x=WORLD_W/2;P.y=WORLD_H/2;
+    P.hp=100;P.maxHp=100;
+    P.xp=0;P.xpNext=3;P.level=1;
+    P.iframes=0;P.facing=1;P.wt=0;P.wf=0;P.regen=0;
+    P.weapons=[{id:'waterJet',level:1,timer:0}];P.pass={};
+    cam.x=P.x;cam.y=P.y;
+
+    genObstacles();
+    gState='playing';
+}
+
+// ─── Update ───────────────────────────────────────────────────────────────────
+let lastT=0;
+function update(dt) {
+    if(gState!=='playing') return;
+    gTime+=dt;
+    if(bossAlert>0) bossAlert-=dt;
+    if(gTime>=1800){gState='win';return;}
+
+    // Boss schedule
+    const bossSchedule=[
+        {t:60,type:'megaContam'},{t:300,type:'superBiofilm'},
+        {t:600,type:'megaContam'},{t:900,type:'superBiofilm'},
+        {t:1200,type:'megaContam'},{t:1500,type:'superBiofilm'},
+    ];
+    for(const b of bossSchedule) if(gTime>=b.t&&!bossLog[b.t]){bossLog[b.t]=true;spawnBoss(b.type);}
+
+    // Boost timers
+    if(boosts.speed>0) boosts.speed-=dt;
+    if(boosts.magnet>0) boosts.magnet-=dt;
+
+    // Player movement
+    let dx=0,dy=0;
+    if(keys['w']||keys['arrowup'])    dy-=1;
+    if(keys['s']||keys['arrowdown'])  dy+=1;
+    if(keys['a']||keys['arrowleft'])  dx-=1;
+    if(keys['d']||keys['arrowright']) dx+=1;
+    if(dx||dy){
+        const m=Math.sqrt(dx*dx+dy*dy);
+        const sp=P.speed*spdMult();
+        P.x+=(dx/m)*sp*dt; P.y+=(dy/m)*sp*dt;
+        if(dx) P.facing=dx>0?1:-1;
+        P.wt+=dt*7; P.wf=P.wt;
+    }
+
+    // ── Border repulsion (membrane boundary) ──────────────────────────────────
+    // Soft repulsion zone: BORDER_ZONE..BORDER_ZONE*0.55 from edge
+    // Hard clamp at BORDER_ZONE*0.55
+    const REPEL_START = BORDER_ZONE;
+    const REPEL_HARD  = BORDER_ZONE * 0.55;
+    function repelAxis(pos, worldSize) {
+        let r = pos;
+        const lo = REPEL_START, hi = worldSize - REPEL_START;
+        const loH = REPEL_HARD, hiH = worldSize - REPEL_HARD;
+        if (pos < lo) {
+            const pen = (lo - pos) / (lo - loH);
+            r += pen * 380 * dt;
+        }
+        if (pos > hi) {
+            const pen = (pos - hi) / (hiH - hi);
+            r -= pen * 380 * dt;
+        }
+        return clamp(r, loH, worldSize - loH);
+    }
+    P.x = repelAxis(P.x, WORLD_W);
+    P.y = repelAxis(P.y, WORLD_H);
+
+    // ── Obstacle collision (player only) ─────────────────────────────────────
+    const PR=22; // player radius
+    for(const ob of obstacles) {
+        if(ob.type==='col') {
+            const d=dist(P.x,P.y,ob.x,ob.y);
+            const mn=ob.r+PR;
+            if(d<mn&&d>0){const a=ang(ob.x,ob.y,P.x,P.y);P.x=ob.x+Math.cos(a)*mn;P.y=ob.y+Math.sin(a)*mn;}
+        } else {
+            // AABB pushout
+            const lx=ob.x-PR,rx=ob.x+ob.w+PR,ty=ob.y-PR,by=ob.y+ob.h+PR;
+            if(P.x>lx&&P.x<rx&&P.y>ty&&P.y<by){
+                const dL=P.x-lx,dR=rx-P.x,dT=P.y-ty,dB=by-P.y;
+                const mn=Math.min(dL,dR,dT,dB);
+                if(mn===dL)P.x-=dL; else if(mn===dR)P.x+=dR;
+                else if(mn===dT)P.y-=dT; else P.y+=dB;
+            }
+        }
+    }
+
+    cam.x=P.x; cam.y=P.y;
+
+    // HP regen & iframes
+    if(P.regen>0) P.hp=Math.min(P.maxHp,P.hp+P.regen*dt);
+    if(P.iframes>0) P.iframes-=dt;
+
+    // ── Weapons ───────────────────────────────────────────────────────────────
+    orbitAng+=dt*2.2;
+    for(const w of P.weapons){
+        if(w.id==='backwash'||w.id==='nanoFilter') continue;
+        const def=WDEFS[w.id], cd=def.cd[w.level-1]*cdMult();
+        w.timer+=dt; if(w.timer>=cd){w.timer=0;fireWeapon(w.id,w);}
+    }
+    // Backwash orbit
+    const bwI=P.weapons.find(w=>w.id==='backwash');
+    if(bwI){
+        const def=WDEFS.backwash,lv=bwI.level-1;
+        const cnt=def.cnt[lv],sz=def.sz[lv]*szMult(),dmg=def.dmg[lv]*dmgMult()*dt;
+        for(let i=0;i<cnt;i++){
+            const a=orbitAng+(i/cnt)*Math.PI*2;
+            const ox=P.x+Math.cos(a)*88,oy=P.y+Math.sin(a)*88;
+            for(const e of enemies) if(dist(ox,oy,e.x,e.y)<sz+e.w/2) hitEnemy(e,dmg,false);
+        }
+    }
+    // Nano-filter aura
+    const nfI=P.weapons.find(w=>w.id==='nanoFilter');
+    if(nfI){
+        const def=WDEFS.nanoFilter,lv=nfI.level-1;
+        const sz=def.sz[lv]*szMult(),dmg=def.dmg[lv]*dmgMult()*dt;
+        for(const e of enemies) if(dist(P.x,P.y,e.x,e.y)<sz+e.w/2) hitEnemy(e,dmg,false);
+    }
+
+    // ── Enemy spawning ────────────────────────────────────────────────────────
+    spawnTimer+=dt;
+    const spawnInt=Math.max(0.3, 2.5*Math.pow(0.93, gTime/30));
+    const batch=Math.min(8,Math.max(1,Math.floor(1+gTime/180)));
+    if(spawnTimer>=spawnInt){
+        spawnTimer=0;
+        const pool=Object.entries(EDEFS)
+            .filter(([k,v])=>!v.boss&&(v.unlockT||0)<=gTime)
+            .map(([k,v])=>({type:k,wt:v.wt}));
+        for(let i=0;i<batch;i++){
+            const tot=pool.reduce((s,t)=>s+t.wt,0);
+            let r=Math.random()*tot;
+            for(const t of pool){r-=t.wt;if(r<=0){enemies.push(mkEnemy(t.type));break;}}
+        }
+    }
+
+    // ── Enemy update ──────────────────────────────────────────────────────────
+    for(let i=enemies.length-1;i>=0;i--){
+        const e=enemies[i];
+        if(e.dead){enemies.splice(i,1);continue;}
+        e.anim+=dt;
+        const a=ang(e.x,e.y,P.x,P.y);
+        e.x+=Math.cos(a)*e.spd*dt; e.y+=Math.sin(a)*e.spd*dt;
+        // DoT
+        if(e.dot>0){e.dotT-=dt;if(e.dotT<=0){e.dotT=0.5;hitEnemy(e,e.dot,true);}}
+        // Per-enemy hit cooldown
+        if(e.hitTimer>0) e.hitTimer-=dt;
+        // Discrete player collision
+        const d=dist(P.x,P.y,e.x,e.y);
+        if(d<20+e.w/2*0.7&&e.hitTimer<=0){
+            P.hp-=e.dmg*incomingDmgMult();
+            e.hitTimer=0.75; P.iframes=0.15;
+            const kb=ang(e.x,e.y,P.x,P.y);
+            P.x+=Math.cos(kb)*22;P.y+=Math.sin(kb)*22;
+            if(P.hp<=0){P.hp=0;gState='gameover';}
+        }
+    }
+
+    // ── Projectile update ─────────────────────────────────────────────────────
+    for(let i=projs.length-1;i>=0;i--){
+        const p=projs[i];
+        p.life-=dt; if(p.life<=0){projs.splice(i,1);continue;}
+        if(p.type==='drop'){
+            if(p.y<p.targetY){p.y+=p.vy*dt;}
+            else{
+                for(const e of enemies) if(dist(p.x,p.targetY,e.x,e.y)<p.sz+e.w/2&&!p.hit.has(e.id)){
+                    p.hit.add(e.id);hitEnemy(e,p.dmg,false);
+                    if(p.dot){e.dot=Math.max(e.dot,p.dot);e.dotT=0.5;}
+                }
+                projs.splice(i,1);
+            }
+            continue;
+        }
+        if(p.type==='ring'){
+            for(const e of enemies) if(!p.hit.has(e.id)&&dist(P.x,P.y,e.x,e.y)<p.sz+e.w/2){
+                p.hit.add(e.id);hitEnemy(e,p.dmg,false);p.pierced++;
+            }
+            continue;
+        }
+        p.x+=p.vx*dt;p.y+=p.vy*dt;
+        for(const e of enemies){
+            if(p.hit.has(e.id)) continue;
+            if(dist(p.x,p.y,e.x,e.y)<p.sz+e.w/2){
+                p.hit.add(e.id);hitEnemy(e,p.dmg,false);p.pierced++;
+                if(p.pierced>=p.pierce){p.life=0;break;}
+            }
+        }
+    }
+
+    // ── Powerup spawning ──────────────────────────────────────────────────────
+    pupTimer+=dt;
+    if(pupTimer>=22){pupTimer=0;spawnPowerup();}
+
+    // ── Powerup update ────────────────────────────────────────────────────────
+    for(let i=powerups.length-1;i>=0;i--){
+        const p=powerups[i];
+        p.anim+=dt; p.life-=dt;
+        if(p.life<=0){powerups.splice(i,1);continue;}
+        if(dist(P.x,P.y,p.x,p.y)<32){
+            // Collect!
+            if(p.id==='magnet'){
+                boosts.magnet=p.duration;
+                // Instantly pull all orbs to player
+                for(const o of xpOrbs){o.x=P.x+rng(-12,12);o.y=P.y+rng(-12,12);}
+            } else if(p.id==='speed'){
+                boosts.speed=p.duration;
+            } else if(p.id==='health'){
+                P.hp=Math.min(P.maxHp,P.hp+P.maxHp*0.35);
+            }
+            // Collect burst
+            for(let j=0;j<14;j++){
+                const a=(j/14)*Math.PI*2;
+                particles.push({x:p.x,y:p.y,vx:Math.cos(a)*rng(90,220),vy:Math.sin(a)*rng(90,220),col:p.col,sz:rng(5,11),life:0.9,max:0.9});
+            }
+            powerups.splice(i,1);
+        }
+    }
+
+    // ── XP orb collection ─────────────────────────────────────────────────────
+    const mr=magnetR();
+    for(let i=xpOrbs.length-1;i>=0;i--){
+        const o=xpOrbs[i];
+        const d=dist(P.x,P.y,o.x,o.y);
+        if(d<mr){const a=ang(o.x,o.y,P.x,P.y);const sp=Math.max(220,(mr-d)*3.5);o.x+=Math.cos(a)*sp*dt;o.y+=Math.sin(a)*sp*dt;}
+        if(dist(P.x,P.y,o.x,o.y)<22){gainXP(o.v);xpOrbs.splice(i,1);}
+    }
+
+    // ── Particles / dmg numbers ───────────────────────────────────────────────
+    for(let i=particles.length-1;i>=0;i--){
+        const p=particles[i];p.life-=dt;if(p.life<=0){particles.splice(i,1);continue;}
+        p.x+=p.vx*dt;p.y+=p.vy*dt;p.vx*=0.93;p.vy*=0.93;
+    }
+    for(let i=dmgNums.length-1;i>=0;i--){
+        const d=dmgNums[i];d.life-=dt;if(d.life<=0){dmgNums.splice(i,1);continue;}
+        d.x+=d.vx*dt;d.y+=d.vy*dt;d.vy+=30*dt;
+    }
+}
+
+// ─── Drawing: Membo ───────────────────────────────────────────────────────────
+function memboBody(cx,cy,sc,facing,wf,alpha) {
+    ctx.save();
+    ctx.globalAlpha=alpha??1;
+    ctx.translate(cx,cy); ctx.scale(facing*sc,sc);
+    // Shadow
+    ctx.fillStyle='rgba(0,0,0,0.18)';
+    ctx.beginPath();ctx.ellipse(0,34,18,6,0,0,Math.PI*2);ctx.fill();
+    // Body gradient
+    const g=ctx.createRadialGradient(-6,-10,4,0,0,28);
+    g.addColorStop(0,'#a8dcff');g.addColorStop(0.45,'#64b8f0');g.addColorStop(1,'#2878cc');
+    ctx.fillStyle=g;
+    ctx.beginPath();ctx.ellipse(0,0,21,28,0,0,Math.PI*2);ctx.fill();
+    // Highlight
+    ctx.fillStyle='rgba(200,240,255,0.3)';
+    ctx.beginPath();ctx.ellipse(-6,-13,8,11,-0.3,0,Math.PI*2);ctx.fill();
+    // Legs
+    const lb=Math.sin(wf)*4;
+    ctx.fillStyle='#4aaee0';
+    ctx.beginPath();ctx.ellipse(-8,25+lb,7,9,0,0,Math.PI*2);ctx.fill();
+    ctx.beginPath();ctx.ellipse(8,25-lb,7,9,0,0,Math.PI*2);ctx.fill();
+    ctx.fillStyle='#357ab0';
+    ctx.beginPath();ctx.ellipse(-9,32+lb,8,5,0.2,0,Math.PI*2);ctx.fill();
+    ctx.beginPath();ctx.ellipse(9,32-lb,8,5,-0.2,0,Math.PI*2);ctx.fill();
+    // Arms
+    const as=Math.sin(wf)*6;
+    ctx.fillStyle='#4aaee0';
+    ctx.beginPath();ctx.ellipse(-23,3+as,7,10,0.4,0,Math.PI*2);ctx.fill();
+    ctx.beginPath();ctx.ellipse(23,3-as,7,10,-0.4,0,Math.PI*2);ctx.fill();
+    ctx.fillStyle='#357ab0';
+    ctx.beginPath();ctx.ellipse(-25,11+as,8,7,0.4,0,Math.PI*2);ctx.fill();
+    ctx.beginPath();ctx.ellipse(25,11-as,8,7,-0.4,0,Math.PI*2);ctx.fill();
+    // Eyes
+    ctx.fillStyle='white';
+    ctx.beginPath();ctx.ellipse(-9,-8,9,10,0,0,Math.PI*2);ctx.fill();
+    ctx.beginPath();ctx.ellipse(9,-8,9,10,0,0,Math.PI*2);ctx.fill();
+    ctx.fillStyle='#111';
+    ctx.beginPath();ctx.ellipse(-9,-7,4.5,5,0,0,Math.PI*2);ctx.fill();
+    ctx.beginPath();ctx.ellipse(9,-7,4.5,5,0,0,Math.PI*2);ctx.fill();
+    ctx.fillStyle='white';
+    ctx.beginPath();ctx.ellipse(-11,-10,2,2,0,0,Math.PI*2);ctx.fill();
+    ctx.beginPath();ctx.ellipse(7,-10,2,2,0,0,Math.PI*2);ctx.fill();
+    ctx.strokeStyle='rgba(30,90,160,0.7)';ctx.lineWidth=1.8;
+    ctx.beginPath();ctx.arc(0,5,7,0.25,Math.PI-0.25);ctx.stroke();
+    ctx.restore();
+}
+
+// ─── Drawing: HP bar ──────────────────────────────────────────────────────────
+function hpBar(wx,wy,w,hp,maxHp) {
+    if(hp>=maxHp) return;
+    const bw=Math.max(w,28),bx=wx-bw/2,by=wy-w/2-14;
+    ctx.fillStyle='#1a0000';ctx.fillRect(bx,by,bw,4);
+    const pct=hp/maxHp;
+    ctx.fillStyle=pct>0.5?'#44dd44':pct>0.25?'#dddd44':'#dd4444';
+    ctx.fillRect(bx,by,bw*pct,4);
+}
+
+// ─── Drawing: Enemies ─────────────────────────────────────────────────────────
+function drawEnemy(e) {
+    const x=e.x,y=e.y,t=e.type;
+    ctx.save();ctx.translate(x,y);
+    if(t==='bacterium'){
+        ctx.fillStyle=e.col;
+        ctx.beginPath();ctx.ellipse(0,0,e.w/2,e.h/2,0.5,0,Math.PI*2);ctx.fill();
+        ctx.strokeStyle='#ff6666';ctx.lineWidth=1.5;
+        ctx.beginPath();ctx.moveTo(e.w/2,0);
+        ctx.quadraticCurveTo(e.w/2+10,-6+Math.sin(e.anim*3)*5,e.w/2+14,3);ctx.stroke();
+        ctx.fillStyle='#aa1111';ctx.beginPath();ctx.ellipse(0,0,5,4,0,0,Math.PI*2);ctx.fill();
+    } else if(t==='nanoParticle'){
+        ctx.fillStyle=e.col;ctx.shadowColor=e.col;ctx.shadowBlur=6;
+        ctx.beginPath();ctx.arc(0,0,e.w/2,0,Math.PI*2);ctx.fill();ctx.shadowBlur=0;
+        ctx.fillStyle='rgba(255,255,180,0.5)';ctx.beginPath();ctx.arc(-2,-2,3,0,Math.PI*2);ctx.fill();
+    } else if(t==='virus'){
+        ctx.fillStyle=e.col;ctx.beginPath();ctx.arc(0,0,e.w*0.38,0,Math.PI*2);ctx.fill();
+        ctx.strokeStyle='#cc66ee';ctx.lineWidth=2;
+        for(let i=0;i<8;i++){const a=(i/8)*Math.PI*2+e.anim*0.5;
+            ctx.beginPath();ctx.moveTo(Math.cos(a)*e.w*0.38,Math.sin(a)*e.w*0.38);
+            ctx.lineTo(Math.cos(a)*e.w*0.55,Math.sin(a)*e.w*0.55);ctx.stroke();}
+    } else if(t==='colloid'){
+        for(let i=0;i<5;i++){const a=(i/5)*Math.PI*2+e.anim*0.3;
+            ctx.fillStyle=e.col;ctx.beginPath();ctx.arc(Math.cos(a)*e.w*0.35,Math.sin(a)*e.h*0.35,e.w*0.32,0,Math.PI*2);ctx.fill();}
+        ctx.fillStyle='#ff9940';ctx.beginPath();ctx.arc(0,0,e.w*0.28,0,Math.PI*2);ctx.fill();
+    } else if(t==='microplastic'){
+        ctx.fillStyle=e.col;
+        ctx.beginPath();
+        ctx.moveTo(-e.w/2,-e.h/3);ctx.lineTo(-e.w/4,-e.h/2);ctx.lineTo(e.w/3,-e.h/2);
+        ctx.lineTo(e.w/2,0);ctx.lineTo(e.w/3,e.h/2);ctx.lineTo(-e.w/4,e.h/2);ctx.lineTo(-e.w/2,e.h/4);
+        ctx.closePath();ctx.fill();
+        ctx.strokeStyle='#aabbcc';ctx.lineWidth=1.5;ctx.stroke();
+    } else if(t==='biofoulant'){
+        ctx.fillStyle=e.col;ctx.beginPath();ctx.ellipse(0,0,e.w/2,e.h/2,0,0,Math.PI*2);ctx.fill();
+        ctx.strokeStyle='#44aa55';ctx.lineWidth=2;
+        for(let i=0;i<14;i++){const a=(i/14)*Math.PI*2+e.anim*0.2,wv=Math.sin(e.anim*2+i)*4;
+            ctx.beginPath();ctx.moveTo(Math.cos(a)*e.w/2,Math.sin(a)*e.h/2);
+            ctx.lineTo(Math.cos(a+0.2)*(e.w/2+16)+wv,Math.sin(a+0.2)*(e.h/2+12)+wv);ctx.stroke();}
+        ctx.fillStyle='#115522';ctx.beginPath();ctx.arc(0,0,12,0,Math.PI*2);ctx.fill();
+    }
+    ctx.restore();
+    hpBar(x,y,e.w,e.hp,e.maxHp);
+}
+
+function drawBossEnemy(e) {
+    const sx=e.x-cam.x+W/2, sy=e.y-cam.y+H/2;
+    const pulse=1+Math.sin(Date.now()*0.003)*0.08;
+    ctx.save();ctx.translate(sx,sy);ctx.scale(pulse,pulse);
+    ctx.shadowColor=e.col;ctx.shadowBlur=28;ctx.fillStyle=e.col;
+    ctx.beginPath();ctx.ellipse(0,0,e.w/2,e.h/2,0,0,Math.PI*2);ctx.fill();ctx.shadowBlur=0;
+    ctx.fillStyle='rgba(0,0,0,0.25)';
+    for(let i=0;i<6;i++){const a=(i/6)*Math.PI*2+e.anim;
+        ctx.beginPath();ctx.arc(Math.cos(a)*e.w*0.3,Math.sin(a)*e.h*0.3,10,0,Math.PI*2);ctx.fill();}
+    ctx.restore();
+    // Boss HP bar
+    const bw=420,bh=20,bx=W/2-bw/2,by=46;
+    ctx.fillStyle='rgba(0,0,0,0.75)';ctx.beginPath();ctx.roundRect(bx-3,by-3,bw+6,bh+6,6);ctx.fill();
+    ctx.fillStyle='#220000';ctx.fillRect(bx,by,bw,bh);
+    ctx.fillStyle=e.col;ctx.fillRect(bx,by,bw*(e.hp/e.maxHp),bh);
+    ctx.strokeStyle='#444';ctx.lineWidth=1;ctx.strokeRect(bx,by,bw,bh);
+    ctx.fillStyle='white';ctx.font='bold 13px Courier New';ctx.textAlign='center';
+    ctx.fillText(`${e.def.name}  ${Math.ceil(e.hp).toLocaleString()} HP`, W/2, by+14);
+}
+
+// ─── Drawing: Obstacles ───────────────────────────────────────────────────────
+function drawObstacle(ob) {
+    if(ob.type==='col'){
+        // Metallic cylinder
+        const grd=ctx.createRadialGradient(ob.x-ob.r*0.3,ob.y-ob.r*0.3,2,ob.x,ob.y,ob.r);
+        grd.addColorStop(0,'#4a7a9b'); grd.addColorStop(0.6,'#1a3a55'); grd.addColorStop(1,'#0a1e30');
+        ctx.fillStyle=grd;
+        ctx.beginPath();ctx.arc(ob.x,ob.y,ob.r,0,Math.PI*2);ctx.fill();
+        ctx.strokeStyle='rgba(80,160,220,0.5)';ctx.lineWidth=2;
+        ctx.beginPath();ctx.arc(ob.x,ob.y,ob.r,0,Math.PI*2);ctx.stroke();
+        // Membrane pore rings
+        ctx.strokeStyle='rgba(40,120,180,0.3)';ctx.lineWidth=1;
+        ctx.beginPath();ctx.arc(ob.x,ob.y,ob.r*0.6,0,Math.PI*2);ctx.stroke();
+        ctx.beginPath();ctx.arc(ob.x,ob.y,ob.r*0.25,0,Math.PI*2);ctx.stroke();
+        // Highlight
+        ctx.fillStyle='rgba(150,220,255,0.12)';
+        ctx.beginPath();ctx.ellipse(ob.x-ob.r*0.28,ob.y-ob.r*0.28,ob.r*0.35,ob.r*0.2,-0.6,0,Math.PI*2);ctx.fill();
+    } else {
+        const grd=ctx.createLinearGradient(ob.x,ob.y,ob.x+ob.w,ob.y+ob.h);
+        grd.addColorStop(0,'#1a3a55'); grd.addColorStop(1,'#0e2538');
+        ctx.fillStyle=grd;ctx.fillRect(ob.x,ob.y,ob.w,ob.h);
+        ctx.strokeStyle='rgba(60,140,200,0.45)';ctx.lineWidth=1.5;ctx.strokeRect(ob.x,ob.y,ob.w,ob.h);
+        // Membrane fibre lines
+        ctx.strokeStyle='rgba(30,90,140,0.25)';ctx.lineWidth=1;
+        const isH=ob.w>ob.h;
+        if(isH){ for(let xx=ob.x+12;xx<ob.x+ob.w;xx+=18){ctx.beginPath();ctx.moveTo(xx,ob.y);ctx.lineTo(xx,ob.y+ob.h);ctx.stroke();} }
+        else   { for(let yy=ob.y+12;yy<ob.y+ob.h;yy+=18){ctx.beginPath();ctx.moveTo(ob.x,yy);ctx.lineTo(ob.x+ob.w,yy);ctx.stroke();} }
+    }
+}
+
+// ─── Drawing: Background + Border ────────────────────────────────────────────
+function drawBG() {
+    ctx.fillStyle='#060e1e'; ctx.fillRect(0,0,W,H);
+
+    const gs=52;
+    const ox=((-cam.x%gs)+gs)%gs, oy=((-cam.y%gs)+gs)%gs;
+    ctx.strokeStyle='rgba(20,70,110,0.45)';ctx.lineWidth=1;
+    for(let x=ox-gs;x<W+gs;x+=gs){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,H);ctx.stroke();}
+    for(let y=oy-gs;y<H+gs;y+=gs){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke();}
+    ctx.fillStyle='rgba(40,120,200,0.3)';
+    for(let x=ox-gs;x<W+gs;x+=gs) for(let y=oy-gs;y<H+gs;y+=gs){
+        ctx.beginPath();ctx.arc(x,y,3.5,0,Math.PI*2);ctx.fill();
+    }
+    // Flow lines
+    const ft=gTime*0.04;
+    ctx.strokeStyle='rgba(30,100,160,0.1)';ctx.lineWidth=2;
+    for(let i=0;i<6;i++){const fy=((oy+i*90+(ft*20)%90)%H+H)%H-gs;
+        ctx.beginPath();ctx.moveTo(0,fy);ctx.lineTo(W,fy+30);ctx.stroke();}
+
+    // ── Border: "contamination boundary" membrane wall ────────────────────────
+    // Draw a darkening vignette from world edges into playable area
+    // Transform world boundary corners to screen coords
+    const toS = (wx,wy) => [wx-cam.x+W/2, wy-cam.y+H/2];
+    const [x0s,y0s]=toS(0,0);
+    const [xWs,yHs]=toS(WORLD_W,WORLD_H);
+
+    // Dark overlay near world edges
+    const fadeW=BORDER_ZONE+80;
+
+    // Left edge band
+    if(x0s+fadeW>0){
+        const gL=ctx.createLinearGradient(x0s,0,x0s+fadeW,0);
+        gL.addColorStop(0,'rgba(2,5,14,0.97)');gL.addColorStop(1,'rgba(2,5,14,0)');
+        ctx.fillStyle=gL;ctx.fillRect(Math.max(0,x0s),0,Math.min(W,fadeW),H);
+    }
+    // Right edge band
+    if(xWs-fadeW<W){
+        const gR=ctx.createLinearGradient(xWs,0,xWs-fadeW,0);
+        gR.addColorStop(0,'rgba(2,5,14,0.97)');gR.addColorStop(1,'rgba(2,5,14,0)');
+        ctx.fillStyle=gR;ctx.fillRect(Math.max(0,xWs-fadeW),0,Math.min(W,fadeW),H);
+    }
+    // Top edge
+    if(y0s+fadeW>0){
+        const gT=ctx.createLinearGradient(0,y0s,0,y0s+fadeW);
+        gT.addColorStop(0,'rgba(2,5,14,0.97)');gT.addColorStop(1,'rgba(2,5,14,0)');
+        ctx.fillStyle=gT;ctx.fillRect(0,Math.max(0,y0s),W,Math.min(H,fadeW));
+    }
+    // Bottom edge
+    if(yHs-fadeW<H){
+        const gB=ctx.createLinearGradient(0,yHs,0,yHs-fadeW);
+        gB.addColorStop(0,'rgba(2,5,14,0.97)');gB.addColorStop(1,'rgba(2,5,14,0)');
+        ctx.fillStyle=gB;ctx.fillRect(0,Math.max(0,yHs-fadeW),W,Math.min(H,fadeW));
+    }
+
+    // Glowing membrane boundary wall lines
+    const wallAlpha=0.55+Math.sin(Date.now()*0.002)*0.15;
+    const drawBorderLine = (ax,ay,bx,by) => {
+        const [sx1,sy1]=toS(ax,ay), [sx2,sy2]=toS(bx,by);
+        ctx.strokeStyle=`rgba(30,140,220,${wallAlpha})`;
+        ctx.lineWidth=3;ctx.shadowColor='#1a8adc';ctx.shadowBlur=12;
+        ctx.beginPath();ctx.moveTo(sx1,sy1);ctx.lineTo(sx2,sy2);ctx.stroke();
+        ctx.shadowBlur=0;
+        // Tick marks every 120px
+        const dx=bx-ax,dy=by-ay,len=Math.sqrt(dx*dx+dy*dy);
+        const nx=dy/len,ny=-dx/len; // normal
+        const steps=Math.floor(len/120);
+        for(let j=0;j<=steps;j++){
+            const t=j/steps;
+            const [tx,ty]=toS(ax+dx*t,ay+dy*t);
+            ctx.strokeStyle=`rgba(60,180,255,${wallAlpha*0.7})`;
+            ctx.lineWidth=1;
+            ctx.beginPath();ctx.moveTo(tx-nx*8,ty-ny*8);ctx.lineTo(tx+nx*8,ty+ny*8);ctx.stroke();
+        }
+    };
+    const BZ=BORDER_ZONE;
+    drawBorderLine(BZ,BZ,WORLD_W-BZ,BZ);
+    drawBorderLine(BZ,WORLD_H-BZ,WORLD_W-BZ,WORLD_H-BZ);
+    drawBorderLine(BZ,BZ,BZ,WORLD_H-BZ);
+    drawBorderLine(WORLD_W-BZ,BZ,WORLD_W-BZ,WORLD_H-BZ);
+
+    // "CONTAMINATION BOUNDARY" label near border if player is close
+    const edgeDist=Math.min(P.x-BZ,P.y-BZ,WORLD_W-BZ-P.x,WORLD_H-BZ-P.y);
+    if(edgeDist<400){
+        const alpha=clamp((400-edgeDist)/400,0,0.9);
+        ctx.fillStyle=`rgba(80,180,255,${alpha*0.7})`;
+        ctx.font='bold 13px Courier New';ctx.textAlign='center';
+        ctx.fillText('⚠ CONTAMINATION BOUNDARY ⚠', W/2, H/2-180);
+    }
+}
+
+// ─── Drawing: Powerup ─────────────────────────────────────────────────────────
+function drawPowerup(p) {
+    const sx=p.x-cam.x+W/2, sy=p.y-cam.y+H/2;
+    if(sx<-60||sx>W+60||sy<-60||sy>H+60) return;
+    const bob=Math.sin(p.anim*2.5)*5;
+    const pulse=0.85+Math.sin(p.anim*3)*0.15;
+    ctx.save();
+    ctx.translate(sx,sy+bob);
+    // Glow ring
+    ctx.strokeStyle=p.col;ctx.lineWidth=2;ctx.shadowColor=p.col;ctx.shadowBlur=18;
+    ctx.globalAlpha=pulse*0.7;
+    ctx.beginPath();ctx.arc(0,0,22,0,Math.PI*2);ctx.stroke();
+    ctx.shadowBlur=0;
+    // Inner fill
+    ctx.globalAlpha=pulse*0.25;
+    ctx.fillStyle=p.col;ctx.beginPath();ctx.arc(0,0,20,0,Math.PI*2);ctx.fill();
+    ctx.globalAlpha=1;
+    // Icon
+    ctx.font='22px serif';ctx.textAlign='center';ctx.textBaseline='middle';
+    ctx.fillText(p.icon,0,0);
+    ctx.textBaseline='alphabetic';
+    // Label
+    ctx.fillStyle=p.col;ctx.font='bold 9px Courier New';
+    ctx.fillText(p.label,0,28);
+    // Despawn countdown ring
+    const lifePct=p.life/18;
+    ctx.strokeStyle=`rgba(255,255,255,0.3)`;ctx.lineWidth=2;
+    ctx.beginPath();ctx.arc(0,0,26,-Math.PI/2,-Math.PI/2+Math.PI*2*lifePct);ctx.stroke();
+    ctx.restore();
+}
+
+// ─── Drawing: HUD ─────────────────────────────────────────────────────────────
+function drawHUD() {
+    // Timer
+    const m=Math.floor(gTime/60),s=Math.floor(gTime%60);
+    ctx.fillStyle='rgba(0,0,0,0.65)';ctx.beginPath();ctx.roundRect(W/2-65,8,130,38,8);ctx.fill();
+    ctx.fillStyle='#88ccff';ctx.font='bold 26px Courier New';ctx.textAlign='center';
+    ctx.fillText(`${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`,W/2,36);
+
+    // HP bar
+    const hx=18,hy=H-42,hw=210,hh=18;
+    ctx.fillStyle='rgba(0,0,0,0.7)';ctx.beginPath();ctx.roundRect(hx-3,hy-3,hw+6,hh+6,6);ctx.fill();
+    ctx.fillStyle='#330000';ctx.fillRect(hx,hy,hw,hh);
+    const hp=P.hp/P.maxHp;
+    ctx.fillStyle=hp>0.5?'#33cc33':hp>0.25?'#cccc33':'#cc3333';
+    ctx.fillRect(hx,hy,hw*hp,hh);
+    ctx.strokeStyle='#555';ctx.lineWidth=1;ctx.strokeRect(hx,hy,hw,hh);
+    ctx.fillStyle='white';ctx.font='bold 11px Courier New';ctx.textAlign='center';
+    ctx.fillText(`${Math.ceil(P.hp)} / ${P.maxHp} HP`,hx+hw/2,hy+13);
+
+    // Threat meter
+    const idm=incomingDmgMult(), resist=(P.pass.resistance||0);
+    const threatPct=Math.min(idm/3,1);
+    ctx.fillStyle='rgba(0,0,0,0.5)';ctx.beginPath();ctx.roundRect(18,H-68,210,10,4);ctx.fill();
+    const tc=idm<1.5?'#44aaff':idm<2.0?'#ffcc44':'#ff4444';
+    ctx.fillStyle=tc;ctx.beginPath();ctx.roundRect(18,H-68,210*threatPct,10,4);ctx.fill();
+    ctx.fillStyle='#556677';ctx.font='10px Courier New';ctx.textAlign='left';
+    ctx.fillText(`THREAT ×${idm.toFixed(2)}${resist>0?' (-'+Math.round(resist*12)+'%)':''}`,18,H-71);
+
+    // XP bar
+    const xw=320,xh=10,xx=W/2-xw/2,xy=H-18;
+    ctx.fillStyle='#0a0a28';ctx.fillRect(xx,xy,xw,xh);
+    ctx.fillStyle='#3366ff';ctx.fillRect(xx,xy,xw*(P.xp/P.xpNext),xh);
+    ctx.strokeStyle='#223366';ctx.lineWidth=1;ctx.strokeRect(xx,xy,xw,xh);
+    ctx.fillStyle='#99aaff';ctx.font='10px Courier New';ctx.textAlign='center';
+    ctx.fillText(`LV ${P.level}  ·  ${P.xp.toFixed(0)}/${P.xpNext} XP`,xx+xw/2,xy-2);
+
+    // Score panel
+    ctx.fillStyle='rgba(0,0,0,0.6)';ctx.beginPath();ctx.roundRect(W-188,8,180,72,8);ctx.fill();
+    ctx.textAlign='right';
+    ctx.fillStyle='#ffcc44';ctx.font='bold 13px Courier New';ctx.fillText(`SCORE: ${score.toLocaleString()}`,W-12,28);
+    ctx.fillStyle='#ff8888';ctx.fillText(`KILLS: ${kills.toLocaleString()}`,W-12,48);
+    ctx.fillStyle='#88ff88';ctx.fillText(`DMG: ${totalDmg.toFixed(0)}`,W-12,68);
+
+    // Active boosts
+    let bx2=18;
+    if(boosts.speed>0){
+        ctx.fillStyle='rgba(0,0,0,0.65)';ctx.beginPath();ctx.roundRect(bx2,H-98,90,22,5);ctx.fill();
+        ctx.fillStyle='#ffff44';ctx.font='bold 11px Courier New';ctx.textAlign='left';
+        ctx.fillText(`⚡ SPEED ${boosts.speed.toFixed(1)}s`,bx2+5,H-82);bx2+=96;
+    }
+    if(boosts.magnet>0){
+        ctx.fillStyle='rgba(0,0,0,0.65)';ctx.beginPath();ctx.roundRect(bx2,H-98,96,22,5);ctx.fill();
+        ctx.fillStyle='#ff88ff';ctx.font='bold 11px Courier New';ctx.textAlign='left';
+        ctx.fillText(`🧲 MAGNET ${boosts.magnet.toFixed(1)}s`,bx2+5,H-82);
+    }
+
+    // Active weapons
+    let wx=18;
+    ctx.font='bold 10px Courier New';ctx.textAlign='left';
+    for(const w of P.weapons){
+        const def=WDEFS[w.id];
+        ctx.fillStyle='rgba(0,0,0,0.65)';ctx.beginPath();ctx.roundRect(wx,10,88,38,6);ctx.fill();
+        ctx.fillStyle='#9aaeff';ctx.fillText(def.icon+' '+def.name.slice(0,8),wx+5,24);
+        ctx.fillStyle='#778899';ctx.fillText(`Lv${w.level}/${def.maxLv}`,wx+5,40);
+        wx+=94;
+    }
+
+    // Music toggle hint
+    ctx.fillStyle='rgba(50,70,90,0.8)';ctx.font='10px Courier New';ctx.textAlign='right';
+    ctx.fillText(`[M] ${Music.isMuted()?'Music OFF':'Music ON'}`,W-8,H-6);
+
+    // Boss alert
+    if(bossAlert>0&&Math.floor(Date.now()/400)%2===0){
+        ctx.fillStyle='rgba(255,30,30,0.85)';ctx.font='bold 22px Courier New';ctx.textAlign='center';
+        ctx.fillText('⚠  BOSS CONTAMINANT INCOMING  ⚠',W/2,96);
+    }
+}
+
+// ─── Drawing: Level-up ────────────────────────────────────────────────────────
+function drawLevelUp() {
+    ctx.fillStyle='rgba(0,0,0,0.78)';ctx.fillRect(0,0,W,H);
+    ctx.fillStyle='#88ccff';ctx.font='bold 40px Courier New';ctx.textAlign='center';
+    ctx.fillText('MEMBRANE UPGRADED!',W/2,H/2-180);
+    ctx.fillStyle='#668899';ctx.font='16px Courier New';
+    ctx.fillText(`Level ${P.level}  — Choose an upgrade:`,W/2,H/2-138);
+    const cw=230,ch=165,total=levelChoices.length*cw+(levelChoices.length-1)*18;
+    const startX=W/2-total/2;
+    levelChoices.forEach((c,i)=>{
+        const cx=startX+i*(cw+18),cy=H/2-100;
+        ctx.fillStyle='rgba(8,20,48,0.92)';ctx.beginPath();ctx.roundRect(cx,cy,cw,ch,12);ctx.fill();
+        ctx.strokeStyle=c.kind==='weapon'?'#3377ff':'#33aa55';ctx.lineWidth=2;
+        ctx.beginPath();ctx.roundRect(cx,cy,cw,ch,12);ctx.stroke();
+        ctx.font='34px serif';ctx.textAlign='center';ctx.fillText(c.def.icon,cx+cw/2,cy+50);
+        ctx.fillStyle='white';ctx.font='bold 13px Courier New';ctx.fillText(c.def.name,cx+cw/2,cy+76);
+        ctx.fillStyle='#aaaaff';ctx.font='11px Courier New';ctx.fillText(`Level ${c.lv}`,cx+cw/2,cy+94);
+        ctx.fillStyle='#667788';ctx.font='11px Courier New';
+        let line='',ly=cy+114;
+        for(const w of c.def.desc.split(' ')){
+            const test=line+w+' ';
+            if(ctx.measureText(test).width>cw-18){ctx.fillText(line,cx+cw/2,ly);line=w+' ';ly+=15;}
+            else line=test;
+        }
+        ctx.fillText(line,cx+cw/2,ly);
+        ctx.fillStyle='#ffcc44';ctx.font='bold 13px Courier New';
+        ctx.fillText(`[ Press ${i+1} ]`,cx+cw/2,cy+ch-10);
+    });
+}
+
+// ─── Drawing: Menu ────────────────────────────────────────────────────────────
+function drawMenu() {
+    ctx.fillStyle='#060e1e';ctx.fillRect(0,0,W,H);
+    ctx.strokeStyle='rgba(20,70,120,0.5)';ctx.lineWidth=1;
+    for(let x=0;x<W;x+=52){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,H);ctx.stroke();}
+    for(let y=0;y<H;y+=52){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke();}
+    ctx.textAlign='center';
+    ctx.shadowColor='#2266ff';ctx.shadowBlur=30;
+    ctx.fillStyle='#4499ff';ctx.font='bold 62px Courier New';ctx.fillText('MEMBO',W/2,110);
+    ctx.shadowBlur=0;ctx.fillStyle='#6aaddd';ctx.font='bold 28px Courier New';
+    ctx.fillText('MEMBRANE  DEFENDER',W/2,152);
+    memboBody(W/2,305,2.8,1,Date.now()*0.001,1);
+    ctx.fillStyle='#557799';ctx.font='16px Courier New';
+    ctx.fillText('Protect the filtration membrane from biological contaminants!',W/2,440);
+    ctx.fillStyle='#3a5566';ctx.font='13px Courier New';
+    ctx.fillText('WASD — Move  |  Auto-weapons  |  Collect drops to level up  |  M — Music',W/2,464);
+    ctx.fillStyle='#334455';ctx.font='12px Courier New';
+    ctx.fillText('Collect powerups:  🧲 Magnet pulls all XP  |  ⚡ Speed Boost  |  💊 Heal',W/2,490);
+    ctx.fillStyle='#ffcc44';ctx.font='bold 21px Courier New';
+    if(Math.floor(Date.now()/550)%2===0) ctx.fillText('Press  ENTER  to begin',W/2,550);
+    ctx.fillStyle='#334455';ctx.font='11px Courier New';
+    ctx.fillText('Survive 30 minutes to complete the filtration cycle',W/2,590);
+}
+
+// ─── Drawing: Game over / Win ─────────────────────────────────────────────────
+function drawEnd(win) {
+    ctx.fillStyle='rgba(0,0,0,0.88)';ctx.fillRect(0,0,W,H);
+    ctx.textAlign='center';
+    ctx.shadowColor=win?'#44ff88':'#ff4444';ctx.shadowBlur=40;
+    ctx.fillStyle=win?'#44ff88':'#ff5555';ctx.font='bold 50px Courier New';
+    ctx.fillText(win?'✓ FILTRATION COMPLETE!':'✗ MEMBRANE BREACHED',W/2,H/2-140);
+    ctx.shadowBlur=0;ctx.fillStyle='#88aacc';ctx.font='22px Courier New';
+    [
+        `Survival: ${Math.floor(gTime/60)}m ${Math.floor(gTime%60)}s`,
+        `Score: ${score.toLocaleString()}`,
+        `Enemies eliminated: ${kills.toLocaleString()}`,
+        `Total damage dealt: ${totalDmg.toFixed(0)}`,
+        `Level reached: ${P.level}`,
+    ].forEach((r,i)=>ctx.fillText(r,W/2,H/2-60+i*42));
+    ctx.fillStyle='#ffcc44';ctx.font='bold 19px Courier New';
+    if(Math.floor(Date.now()/500)%2===0) ctx.fillText('Press  ENTER  to play again',W/2,H/2+170);
+}
+
+// ─── Render ───────────────────────────────────────────────────────────────────
+function render() {
+    ctx.clearRect(0,0,W,H);
+    if(gState==='menu')   {drawMenu();return;}
+    if(gState==='gameover'){drawEnd(false);return;}
+    if(gState==='win')    {drawEnd(true);return;}
+
+    drawBG();
+
+    ctx.save();
+    ctx.translate(W/2-cam.x, H/2-cam.y);
+
+    // Obstacles
+    for(const ob of obstacles) drawObstacle(ob);
+
+    // XP orbs
+    const now=Date.now();
+    for(const o of xpOrbs){
+        const pulse=Math.sin(now*0.006+o.x)*0.35+0.65;
+        ctx.fillStyle=`rgba(50,140,255,${pulse})`;
+        ctx.shadowColor='#3388ff';ctx.shadowBlur=10;
+        ctx.beginPath();ctx.arc(o.x,o.y,o.sz,0,Math.PI*2);ctx.fill();
+        ctx.shadowBlur=0;
+    }
+
+    // Particles
+    for(const p of particles){
+        ctx.globalAlpha=p.life/p.max;ctx.fillStyle=p.col;
+        ctx.beginPath();ctx.arc(p.x,p.y,p.sz*(p.life/p.max),0,Math.PI*2);ctx.fill();
+    }
+    ctx.globalAlpha=1;
+
+    // Projectiles
+    for(const p of projs){
+        ctx.save();
+        if(p.type==='ring'){
+            ctx.globalAlpha=p.life*1.4;ctx.strokeStyle=p.col;ctx.lineWidth=5;
+            ctx.shadowColor=p.col;ctx.shadowBlur=18;
+            ctx.beginPath();ctx.arc(P.x,P.y,p.sz,0,Math.PI*2);ctx.stroke();
+        } else if(p.type==='drop'){
+            ctx.fillStyle=p.col;ctx.shadowColor=p.col;ctx.shadowBlur=10;
+            ctx.beginPath();ctx.arc(p.x,p.y,p.sz,0,Math.PI*2);ctx.fill();
+            ctx.globalAlpha=0.4;ctx.beginPath();ctx.arc(p.x,p.y-p.sz,p.sz*0.6,0,Math.PI*2);ctx.fill();
+        } else {
+            ctx.fillStyle=p.col;ctx.shadowColor=p.col;ctx.shadowBlur=14;
+            ctx.beginPath();ctx.arc(p.x,p.y,p.sz,0,Math.PI*2);ctx.fill();
+        }
+        ctx.restore();
+    }
+
+    // Backwash orbit
+    const bwI=P.weapons.find(w=>w.id==='backwash');
+    if(bwI){
+        const def=WDEFS.backwash,lv=bwI.level-1,cnt=def.cnt[lv],sz=def.sz[lv]*szMult();
+        for(let i=0;i<cnt;i++){
+            const a=orbitAng+(i/cnt)*Math.PI*2;
+            ctx.fillStyle='#ffdd44';ctx.shadowColor='#ffaa00';ctx.shadowBlur=18;
+            ctx.beginPath();ctx.arc(P.x+Math.cos(a)*88,P.y+Math.sin(a)*88,sz,0,Math.PI*2);ctx.fill();
+            ctx.shadowBlur=0;
+        }
+    }
+
+    // Nano-filter aura
+    const nfI=P.weapons.find(w=>w.id==='nanoFilter');
+    if(nfI){
+        const sz=WDEFS.nanoFilter.sz[nfI.level-1]*szMult();
+        const pulse=Math.sin(now*0.004)*0.08+0.16;
+        ctx.fillStyle=`rgba(255,136,68,${pulse})`;
+        ctx.beginPath();ctx.arc(P.x,P.y,sz,0,Math.PI*2);ctx.fill();
+        ctx.strokeStyle=`rgba(255,136,68,0.32)`;ctx.setLineDash([6,5]);ctx.lineWidth=1.5;
+        ctx.beginPath();ctx.arc(P.x,P.y,sz,0,Math.PI*2);ctx.stroke();ctx.setLineDash([]);
+    }
+
+    // Magnet boost visual
+    if(boosts.magnet>0){
+        const pulse2=Math.sin(now*0.008)*0.08+0.12;
+        ctx.fillStyle=`rgba(255,136,255,${pulse2})`;
+        ctx.beginPath();ctx.arc(P.x,P.y,magnetR(),0,Math.PI*2);ctx.fill();
+    }
+
+    // Enemies (non-boss)
+    for(const e of enemies) if(!e.boss) drawEnemy(e);
+
+    // Powerups (world-space)
+    ctx.restore();
+    for(const p of powerups) drawPowerup(p);
+    ctx.save();ctx.translate(W/2-cam.x,H/2-cam.y);
+
+    // Membo
+    const blinkOn=P.iframes>0&&Math.floor(P.iframes*12)%2===0;
+    if(!blinkOn) memboBody(P.x,P.y,1.22,P.facing,P.wf,1);
+
+    ctx.restore();
+
+    // Bosses (screen space)
+    for(const e of enemies) if(e.boss) drawBossEnemy(e);
+
+    // Damage numbers
+    for(const d of dmgNums){
+        ctx.globalAlpha=d.life/d.max;ctx.fillStyle=d.col;
+        ctx.font='bold 12px Courier New';ctx.textAlign='center';
+        ctx.fillText(d.text,d.x,d.y);
+    }
+    ctx.globalAlpha=1;
+
+    drawHUD();
+    if(gState==='levelup') drawLevelUp();
+}
+
+// ─── Main loop ────────────────────────────────────────────────────────────────
+function loop(ts) {
+    const dt=Math.min((ts-lastT)/1000,0.05);
+    lastT=ts; update(dt); render();
+    requestAnimationFrame(loop);
+}
+requestAnimationFrame(ts=>{lastT=ts;requestAnimationFrame(loop);});
+</script>
+</body>
+</html>
